@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=EtchTTY
+Comment=Terminal with integrated uim-mozc
+Exec="@EXEC@"
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=Etchtty
