@@ -37,8 +37,21 @@ def check(window, path):
         yield True
     send(ord("]"), True)
     assert window.ime.mode == "あ"
-    for k in b"nihon  ":
-        send(k)
+    def convert():
+        for k in b"nihon":
+            send(k)
+        yield True
+        pre = window.preedit
+        assert window.caret_index == len(pre.get_text().encode())
+        origin = pre.translate_coordinates(window.term, *pre.get_layout_offsets())
+        for _ in range(2):
+            send(ord(" "))
+            yield True
+            assert pre.get_text() == "".join(s for _, s in window.ime.parts)
+            after = pre.translate_coordinates(window.term, *pre.get_layout_offsets())
+            assert after == origin, (origin, after)
+
+    yield from convert()
     label = window.popup.get_text()
     assert "日本" in label and window.ime.count
     for i in range(6):
@@ -47,8 +60,7 @@ def check(window, path):
         if i == 3:
             send(ord("]"), True)
             send(ord("]"), True)
-            for k in b"nihon  ":
-                send(k)
+            yield from convert()
             assert window.anchor[1] >= window.term.get_allocated_height() - 4 * window.term.get_char_height()
         yield True
         assert window.popup.get_mapped() and window.popup.get_text() == label

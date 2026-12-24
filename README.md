@@ -6,7 +6,7 @@ GTK 3 / VTE と uim-mozc を使った Linux 向け端末です。
 
 ## 起動
 
-Debian 系では python3-gi、gir1.2-gtk-3.0、gir1.2-vte-2.91、libuim8、uim-mozc が必要です。
+Debian 系では python3-gi、python3-gi-cairo、gir1.2-gtk-3.0、gir1.2-vte-2.91、libuim8、uim-mozc が必要です。
 
 ```sh
 ./etchtty.py

@@ -71,6 +71,8 @@ class Terminal(Gtk.Window):
         t.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
         self.anchor = None
         self.preedit = Gtk.Label(name="input", xalign=0)
+        self.caret_index = None
+        self.preedit.connect_after("draw", self.draw_caret)
         self.popup = Gtk.Label(name="input", xalign=0)
         for label in (self.preedit, self.popup):
             label.set_no_show_all(True)
@@ -119,6 +121,17 @@ class Terminal(Gtk.Window):
         self.ime.close()
         Gtk.main_quit()
 
+    def draw_caret(self, label, cr):
+        if self.caret_index is None:
+            return False
+        x, y = label.get_layout_offsets()
+        strong, _ = label.get_layout().get_cursor_pos(self.caret_index)
+        cr.set_source_rgb(0.56, 0.89, 0.81)
+        cr.rectangle(x + strong.x // Pango.SCALE, y + strong.y // Pango.SCALE,
+                     2, strong.height // Pango.SCALE)
+        cr.fill()
+        return False
+
     def position(self, overlay, widget, rect):
         if self.anchor is None:
             return False
@@ -130,7 +143,9 @@ class Terminal(Gtk.Window):
             return width, min(label.get_preferred_height_for_width(width)[1], h)
 
         rect.width, rect.height = measure(self.preedit)
-        rect.x = max(0, min(x, w - rect.width))
+        # Keep space for the reading even when conversion shortens it.
+        rect.x = max(0, min(x, w - max(rect.width, 8 * self.term.get_char_width())))
+        self.anchor = (rect.x, y)
         rect.y = max(0, min(y - (rect.height - self.term.get_char_height()) // 2,
                             h - rect.height))
         if widget is self.popup:
@@ -176,10 +191,18 @@ class Terminal(Gtk.Window):
         # Pin the composition until commit, even if a TUI moves the cursor.
         if self.anchor is None:
             self.anchor = self.cursor_anchor()
-        line = "".join(("│" if attr & 4 else "") + highlight(s, attr & 2)
-                       for attr, s in im.parts)
+        # Pango indexes UTF-8 bytes. A literal caret would displace the text
+        # when Mozc moves it from the end to the start of the selected clause.
+        self.caret_index = None
+        offset = 0
+        for attr, s in im.parts:
+            if attr & 4 and not attr & 2:
+                self.caret_index = offset
+            offset += len(s.encode())
+        line = "".join(highlight(s, attr & 2) for attr, s in im.parts)
         choices = "   ".join(highlight(s, active) for active, s in im.choices())
         self.preedit.set_markup(line)
+        self.preedit.queue_draw()
         self.preedit.show()
         self.popup.set_markup(choices)
         self.popup.set_visible(bool(choices))
