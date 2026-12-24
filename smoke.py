@@ -24,6 +24,23 @@ if __name__ == "__main__" and len(sys.argv) > 1:
     sys.exit()
 
 from etchtty import CHILD_ENV, Gdk, Gtk, GLib, Terminal
+import cairo
+
+
+def check_pixels(window, selected):
+    w, h = window.term.get_allocated_width(), window.term.get_allocated_height()
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    window.preedit.draw(cairo.Context(surface))
+    glyphs, _, _ = window.composition()
+    _, x, y, width, _ = glyphs[0]
+    pixels = surface.get_data()
+    stride = surface.get_stride()
+    last = y + window.term.get_char_height() - 1
+    row = pixels[last * stride + x * 4:last * stride + (x + width) * 4]
+    # Both the underline and the inverted background span the entire cell.
+    assert bytes(row) == bytes.fromhex("aaaaaaff") * width
+    if selected:
+        assert pixels[y * stride + x * 4] == 170
 
 
 def check(window, path):
@@ -41,15 +58,19 @@ def check(window, path):
         for k in b"nihon":
             send(k)
         yield True
-        pre = window.preedit
-        assert window.caret_index == len(pre.get_text().encode())
-        origin = pre.translate_coordinates(window.term, *pre.get_layout_offsets())
+        glyphs, caret, (x, y, _) = window.composition()
+        cw = window.term.get_char_width()
+        assert caret == (x + 6 * cw, y)
+        assert all(g[3] == 2 * cw and not g[4] for g in glyphs)
+        assert window.preedit.get_mapped()
+        check_pixels(window, False)
         for _ in range(2):
             send(ord(" "))
             yield True
-            assert pre.get_text() == "".join(s for _, s in window.ime.parts)
-            after = pre.translate_coordinates(window.term, *pre.get_layout_offsets())
-            assert after == origin, (origin, after)
+            glyphs, _, after = window.composition()
+            assert any(g[4] for g in glyphs)
+            check_pixels(window, True)
+            assert after[:2] == (x, y), ((x, y), after)
 
     yield from convert()
     label = window.popup.get_text()
@@ -65,14 +86,15 @@ def check(window, path):
         yield True
         assert window.popup.get_mapped() and window.popup.get_text() == label
         assert window.popup.get_allocated_width() > 20
-        p = window.preedit.get_allocation()
         c = window.popup.get_allocation()
-        _, py = window.preedit.translate_coordinates(window.term, 0, 0)
+        _, _, (px, py, bottom) = window.composition()
         cx, cy = window.popup.translate_coordinates(window.term, 0, 0)
         assert cx >= 0 and cx + c.width <= window.term.get_allocated_width()
         if i < 3:
-            assert cy >= py + p.height, (window.anchor, py, p.height, cy)
+            assert (px, py) == window.anchor
+            assert cy >= bottom, (window.anchor, bottom, cy)
         else:
+            assert px == 0
             assert cy + c.height <= py, (window.anchor, cy, c.height, py)
     send(ord("j"), True)
     assert not window.ime.mode and not window.popup.get_visible() and not window.preedit.get_visible()

@@ -8,13 +8,15 @@ import sys
 CHILD_ENV = os.environ.copy()
 os.environ["GTK_IM_MODULE"] = "gtk-im-context-simple"
 
+import cairo
 import gi
 
 gi.require_version("Atk", "1.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Vte", "2.91")
-from gi.repository import Atk, Gdk, GLib, Gtk, Pango, Vte
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Atk, Gdk, GLib, Gtk, Pango, PangoCairo, Vte
 from mozc import Mozc
 
 SPECIAL = {Gdk.keyval_from_name(name): i for i, name in enumerate(
@@ -64,23 +66,25 @@ class Terminal(Gtk.Window):
         t = self.term = Vte.Terminal()
         overlay.add(t)
         t.set_font(Pango.FontDescription("Monospace 11"))
-        t.set_colors(color("aaaaaa"), color("000000", .80 if screen.is_composited() else 1),
+        self.fg = color("aaaaaa")
+        self.bg = color("000000", .80 if screen.is_composited() else 1)
+        t.set_colors(self.fg, self.bg,
                      [color(s) for s in PALETTE.split()])
         t.set_scrollback_lines(20000)
         t.set_cjk_ambiguous_width(1)
         t.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
         self.anchor = None
-        self.preedit = Gtk.Label(name="input", xalign=0)
-        self.caret_index = None
-        self.preedit.connect_after("draw", self.draw_caret)
+        self.preedit = Gtk.DrawingArea()
+        self.preedit.set_has_window(False)
+        self.preedit.connect("draw", self.draw_preedit)
         self.popup = Gtk.Label(name="input", xalign=0)
-        for label in (self.preedit, self.popup):
-            label.set_no_show_all(True)
-            label.set_line_wrap(True)
-            label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            label.set_max_width_chars(80)
-            overlay.add_overlay(label)
-            overlay.set_overlay_pass_through(label, True)
+        self.popup.set_line_wrap(True)
+        self.popup.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.popup.set_max_width_chars(80)
+        for widget in (self.preedit, self.popup):
+            widget.set_no_show_all(True)
+            overlay.add_overlay(widget)
+            overlay.set_overlay_pass_through(widget, True)
         overlay.connect("get-child-position", self.position)
         bar = Gtk.Box(name="bar", spacing=10)
         box.pack_end(bar, False, False, 0)
@@ -121,38 +125,75 @@ class Terminal(Gtk.Window):
         self.ime.close()
         Gtk.main_quit()
 
-    def draw_caret(self, label, cr):
-        if self.caret_index is None:
+    def composition(self):
+        """Return cell-aligned glyphs, caret and candidate anchor in VTE pixels."""
+        t = self.term
+        cw, ch = t.get_char_width(), t.get_char_height()
+        width = t.get_column_count() * cw
+        x, y = self.anchor
+        if x + 2 * cw > width:
+            x, y = 0, y + ch
+        start = x, y
+        glyphs, caret = [], None
+        for attr, text in self.ime.parts:
+            if attr & 4 and not attr & 2:
+                caret = x, y
+            for char in text:
+                if GLib.unichar_iszerowidth(char) and glyphs:
+                    glyphs[-1][0] += char
+                    continue
+                size = cw * (2 if GLib.unichar_iswide(char) else 1)
+                if x + size > width:
+                    x, y = 0, y + ch
+                glyphs.append([char, x, y, size, bool(attr & 2)])
+                x += size
+        shift = max(0, y + ch - t.get_row_count() * ch)
+        for glyph in glyphs:
+            glyph[2] -= shift
+        if caret:
+            caret = min(caret[0], width - 2), caret[1] - shift
+        return glyphs, caret, (start[0], start[1] - shift, y + ch - shift)
+
+    def draw_preedit(self, widget, cr):
+        if self.anchor is None:
             return False
-        x, y = label.get_layout_offsets()
-        strong, _ = label.get_layout().get_cursor_pos(self.caret_index)
-        cr.set_source_rgb(0.56, 0.89, 0.81)
-        cr.rectangle(x + strong.x // Pango.SCALE, y + strong.y // Pango.SCALE,
-                     2, strong.height // Pango.SCALE)
-        cr.fill()
+        glyphs, caret, _ = self.composition()
+        height = self.term.get_char_height()
+        layout = self.term.create_pango_layout("M")
+        layout.set_font_description(self.term.get_font())
+        baseline = layout.get_baseline() // Pango.SCALE
+        for char, x, y, width, selected in glyphs:
+            # Replace the underlying cursor/text, not the desktop transparency.
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            Gdk.cairo_set_source_rgba(cr, self.fg if selected else self.bg)
+            cr.rectangle(x, y, width, height)
+            cr.fill()
+            cr.set_operator(cairo.OPERATOR_OVER)
+            Gdk.cairo_set_source_rgba(cr, color("000000") if selected else self.fg)
+            layout.set_text(char, -1)
+            cr.move_to(x + (width - layout.get_pixel_size()[0]) // 2,
+                       y + baseline - layout.get_baseline() // Pango.SCALE)
+            PangoCairo.show_layout(cr, layout)
+            if not selected:
+                cr.rectangle(x, y + height - 1, width, 1)
+                cr.fill()
+        if caret:
+            Gdk.cairo_set_source_rgba(cr, self.fg)
+            cr.rectangle(*caret, 2, height)
+            cr.fill()
         return False
 
     def position(self, overlay, widget, rect):
         if self.anchor is None:
             return False
-        x, y = self.anchor
         w, h = overlay.get_allocated_width(), overlay.get_allocated_height()
-
-        def measure(label):
-            width = min(label.get_preferred_width()[1], w)
-            return width, min(label.get_preferred_height_for_width(width)[1], h)
-
-        rect.width, rect.height = measure(self.preedit)
-        # Keep space for the reading even when conversion shortens it.
-        rect.x = max(0, min(x, w - max(rect.width, 8 * self.term.get_char_width())))
-        self.anchor = (rect.x, y)
-        rect.y = max(0, min(y - (rect.height - self.term.get_char_height()) // 2,
-                            h - rect.height))
+        rect.x, rect.y, rect.width, rect.height = 0, 0, w, h
         if widget is self.popup:
-            above = rect.y - 2
-            below = rect.y + rect.height + 2
-            rect.width, rect.height = measure(widget)
-            rect.x = min(rect.x, w - rect.width)
+            _, _, (x, top, bottom) = self.composition()
+            above, below = top - 2, bottom + 2
+            rect.width = min(widget.get_preferred_width()[1], w)
+            rect.height = min(widget.get_preferred_height_for_width(rect.width)[1], h)
+            rect.x = min(x, w - rect.width)
             if below + rect.height <= h or h - below >= above:
                 rect.y = below
                 rect.height = max(1, min(rect.height, h - below))
@@ -191,17 +232,7 @@ class Terminal(Gtk.Window):
         # Pin the composition until commit, even if a TUI moves the cursor.
         if self.anchor is None:
             self.anchor = self.cursor_anchor()
-        # Pango indexes UTF-8 bytes. A literal caret would displace the text
-        # when Mozc moves it from the end to the start of the selected clause.
-        self.caret_index = None
-        offset = 0
-        for attr, s in im.parts:
-            if attr & 4 and not attr & 2:
-                self.caret_index = offset
-            offset += len(s.encode())
-        line = "".join(highlight(s, attr & 2) for attr, s in im.parts)
         choices = "   ".join(highlight(s, active) for active, s in im.choices())
-        self.preedit.set_markup(line)
         self.preedit.queue_draw()
         self.preedit.show()
         self.popup.set_markup(choices)
