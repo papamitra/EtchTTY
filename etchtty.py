@@ -33,6 +33,12 @@ def color(hexcode, alpha=1.0):
     return rgba
 
 
+def cells(char):
+    if GLib.unichar_iszerowidth(char):
+        return 0
+    return 2 if GLib.unichar_iswide(char) else 1
+
+
 def highlight(text, selected):
     text = GLib.markup_escape_text(text)
     if selected:
@@ -95,7 +101,8 @@ class Terminal(Gtk.Window):
         bar.pack_end(size, False, False, 0)
         t.connect("size-allocate", lambda *_: size.set_text(
             f"{t.get_column_count()} × {t.get_row_count()}"))
-        self.ime = Mozc(t.feed_child)
+        self.pending_echo = None
+        self.ime = Mozc(self.commit_text)
         self.refresh()
         t.connect("key-press-event", self.key)
         t.connect("child-exited", self.exited)
@@ -139,10 +146,12 @@ class Terminal(Gtk.Window):
             if attr & 4 and not attr & 2:
                 caret = x, y
             for char in text:
-                if GLib.unichar_iszerowidth(char) and glyphs:
+                size = cw * cells(char)
+                if not size and glyphs:
                     glyphs[-1][0] += char
                     continue
-                size = cw * (2 if GLib.unichar_iswide(char) else 1)
+                if not size:
+                    continue
                 if x + size > width:
                     x, y = 0, y + ch
                 glyphs.append([char, x, y, size, bool(attr & 2)])
@@ -219,6 +228,37 @@ class Terminal(Gtk.Window):
         return (col * t.get_char_width(),
                 int(row - t.get_vadjustment().get_value()) * t.get_char_height())
 
+    def input_anchor(self):
+        actual = self.cursor_anchor()
+        if self.pending_echo:
+            previous, predicted, deadline = self.pending_echo
+            if actual == previous and GLib.get_monotonic_time() < deadline:
+                return predicted
+            self.pending_echo = None
+        return actual
+
+    def commit_text(self, data):
+        # Mozc can commit and start another preedit in the same key event.
+        # Until the PTY echoes the commit, VTE still reports the old cursor.
+        t = self.term
+        previous = self.cursor_anchor()
+        x, y = self.anchor or self.input_anchor()
+        self.anchor = None
+        self.pending_echo = None
+        if data and all(b >= 32 for b in data):
+            cw, ch = t.get_char_width(), t.get_char_height()
+            width = t.get_column_count() * cw
+            for char in data.decode():
+                size = cells(char) * cw
+                if x + size > width:
+                    x, y = 0, y + ch
+                x += size
+            if x >= width:
+                x, y = 0, y + ch
+            y = min(y, (t.get_row_count() - 1) * ch)
+            self.pending_echo = previous, (x, y), GLib.get_monotonic_time() + 500_000
+        t.feed_child(data)
+
     def refresh(self):
         im, t = self.ime, self.term
         self.mode.set_text(f"{im.mode}  日本語" if im.mode else "A  英数")
@@ -231,7 +271,7 @@ class Terminal(Gtk.Window):
             return
         # Pin the composition until commit, even if a TUI moves the cursor.
         if self.anchor is None:
-            self.anchor = self.cursor_anchor()
+            self.anchor = self.input_anchor()
         choices = "   ".join(highlight(s, active) for active, s in im.choices())
         self.preedit.queue_draw()
         self.preedit.show()
@@ -239,6 +279,7 @@ class Terminal(Gtk.Window):
         self.popup.set_visible(bool(choices))
 
     def blur(self, *_):
+        self.pending_echo = None
         if self.ime.mode:
             self.ime.direct()
             self.refresh()
@@ -249,6 +290,7 @@ class Terminal(Gtk.Window):
         flags = event.state & Gtk.accelerator_get_default_mod_mask()
         ctrl, shift = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK
         if flags == ctrl and key == Gdk.KEY_bracketright:
+            self.pending_echo = None
             self.ime.toggle()
         elif flags == ctrl and key in (Gdk.KEY_j, Gdk.KEY_J):
             self.blur()
@@ -260,8 +302,11 @@ class Terminal(Gtk.Window):
         elif self.ime.mode and not flags & ~(ctrl | shift):
             code = SPECIAL.get(key, key if 32 <= key <= 126 else None)
             if code is None:
+                self.pending_echo = None
                 return False
             consumed = self.ime.key(code, int(bool(flags & shift)) | (2 if flags & ctrl else 0))
+            if not consumed:
+                self.pending_echo = None
             self.refresh()
             return consumed
         else:

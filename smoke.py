@@ -98,10 +98,19 @@ def check(window, path):
             assert cy + c.height <= py, (window.anchor, cy, c.height, py)
     send(ord("j"), True)
     assert not window.ime.mode and not window.popup.get_visible() and not window.preedit.get_visible()
+    Path(str(path) + ".bottom").unlink()
+    yield True
+    yield True
     send(ord("]"), True)
     for k in b"ai":
         send(k)
+    x, y = window.anchor
     send(Gdk.KEY_Return)
+    # Start another composition before the PTY gets a chance to echo.
+    send(ord("a"))
+    assert window.anchor == (x + 4 * window.term.get_char_width(), y), window.anchor
+    yield True
+    assert window.composition()[2][:2] == (x + 4 * window.term.get_char_width(), y)
     window.blur()
     assert not window.ime.mode
     yield False
