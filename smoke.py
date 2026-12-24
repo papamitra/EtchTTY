@@ -12,7 +12,9 @@ def writer(path):
     tty.setraw(0)
     Path(path).touch()
     for i in range(80):
-        print(f"\033[H\033[2Kframe {i}", end="", flush=True)
+        bottom = Path(path + ".bottom").exists()
+        print(f"\033[H\033[2Kframe {i}" + ("\033[999;990H" if bottom else ""),
+              end="", flush=True)
         time.sleep(.02)
     Path(path).write_bytes(os.read(0, 100))
 
@@ -39,12 +41,29 @@ def check(window, path):
         send(k)
     label = window.popup.get_text()
     assert "日本" in label and window.ime.count
-    for _ in range(6):
+    for i in range(6):
+        if i == 1:
+            Path(str(path) + ".bottom").touch()
+        if i == 3:
+            send(ord("]"), True)
+            send(ord("]"), True)
+            for k in b"nihon  ":
+                send(k)
+            assert window.anchor[1] >= window.term.get_allocated_height() - 4 * window.term.get_char_height()
         yield True
         assert window.popup.get_mapped() and window.popup.get_text() == label
         assert window.popup.get_allocated_width() > 20
+        p = window.preedit.get_allocation()
+        c = window.popup.get_allocation()
+        _, py = window.preedit.translate_coordinates(window.term, 0, 0)
+        cx, cy = window.popup.translate_coordinates(window.term, 0, 0)
+        assert cx >= 0 and cx + c.width <= window.term.get_allocated_width()
+        if i < 3:
+            assert cy >= py + p.height, (window.anchor, py, p.height, cy)
+        else:
+            assert cy + c.height <= py, (window.anchor, cy, c.height, py)
     send(ord("j"), True)
-    assert not window.ime.mode and not window.popup.get_visible()
+    assert not window.ime.mode and not window.popup.get_visible() and not window.preedit.get_visible()
     send(ord("]"), True)
     for k in b"ai":
         send(k)

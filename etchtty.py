@@ -10,10 +10,11 @@ os.environ["GTK_IM_MODULE"] = "gtk-im-context-simple"
 
 import gi
 
+gi.require_version("Atk", "1.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Vte", "2.91")
-from gi.repository import Gdk, GLib, Gtk, Pango, Vte
+from gi.repository import Atk, Gdk, GLib, Gtk, Pango, Vte
 from mozc import Mozc
 
 SPECIAL = {Gdk.keyval_from_name(name): i for i, name in enumerate(
@@ -69,13 +70,15 @@ class Terminal(Gtk.Window):
         t.set_cjk_ambiguous_width(1)
         t.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
         self.anchor = None
+        self.preedit = Gtk.Label(name="input", xalign=0)
         self.popup = Gtk.Label(name="input", xalign=0)
-        self.popup.set_no_show_all(True)
-        self.popup.set_line_wrap(True)
-        self.popup.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.popup.set_max_width_chars(80)
-        overlay.add_overlay(self.popup)
-        overlay.set_overlay_pass_through(self.popup, True)
+        for label in (self.preedit, self.popup):
+            label.set_no_show_all(True)
+            label.set_line_wrap(True)
+            label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            label.set_max_width_chars(80)
+            overlay.add_overlay(label)
+            overlay.set_overlay_pass_through(label, True)
         overlay.connect("get-child-position", self.position)
         bar = Gtk.Box(name="bar", spacing=10)
         box.pack_end(bar, False, False, 0)
@@ -120,13 +123,45 @@ class Terminal(Gtk.Window):
         if self.anchor is None:
             return False
         x, y = self.anchor
-        _, natural = widget.get_preferred_size()
         w, h = overlay.get_allocated_width(), overlay.get_allocated_height()
-        rect.width = min(natural.width, w)
-        rect.height = min(widget.get_preferred_height_for_width(rect.width)[1], h)
+
+        def measure(label):
+            width = min(label.get_preferred_width()[1], w)
+            return width, min(label.get_preferred_height_for_width(width)[1], h)
+
+        rect.width, rect.height = measure(self.preedit)
         rect.x = max(0, min(x, w - rect.width))
-        rect.y = max(0, min(y, h - rect.height))
+        rect.y = max(0, min(y - (rect.height - self.term.get_char_height()) // 2,
+                            h - rect.height))
+        if widget is self.popup:
+            above = rect.y - 2
+            below = rect.y + rect.height + 2
+            rect.width, rect.height = measure(widget)
+            rect.x = min(rect.x, w - rect.width)
+            if below + rect.height <= h or h - below >= above:
+                rect.y = below
+                rect.height = max(1, min(rect.height, h - below))
+            else:
+                rect.height = max(1, min(rect.height, above))
+                rect.y = above - rect.height
         return True
+
+    def cursor_anchor(self):
+        t = self.term
+        col, row = t.get_cursor_position()
+        # VTE's absolute row can include discarded lines even when the
+        # alternate screen's adjustment is zero. ATK uses visible rows.
+        text = t.get_accessible()
+        if isinstance(text, Atk.Text):
+            index = text.get_caret_offset()
+            if index >= 0:
+                caret = text.get_character_extents(index, Atk.CoordType.WINDOW)
+                first = text.get_character_extents(0, Atk.CoordType.WINDOW)
+                y = caret.y - first.y
+                if caret.height > 0 and 0 <= y < t.get_allocated_height():
+                    return col * t.get_char_width(), y
+        return (col * t.get_char_width(),
+                int(row - t.get_vadjustment().get_value()) * t.get_char_height())
 
     def refresh(self):
         im, t = self.ime, self.term
@@ -135,18 +170,19 @@ class Terminal(Gtk.Window):
         (style.add_class if im.mode else style.remove_class)("active")
         if not any(s for _, s in im.parts):
             self.anchor = None
+            self.preedit.hide()
             self.popup.hide()
             return
         # Pin the composition until commit, even if a TUI moves the cursor.
         if self.anchor is None:
-            col, row = t.get_cursor_position()
-            self.anchor = (col * t.get_char_width(),
-                           int(row - t.get_vadjustment().get_value()) * t.get_char_height())
+            self.anchor = self.cursor_anchor()
         line = "".join(("│" if attr & 4 else "") + highlight(s, attr & 2)
                        for attr, s in im.parts)
         choices = "   ".join(highlight(s, active) for active, s in im.choices())
-        self.popup.set_markup(line + ("\n" + choices if choices else ""))
-        self.popup.show()
+        self.preedit.set_markup(line)
+        self.preedit.show()
+        self.popup.set_markup(choices)
+        self.popup.set_visible(bool(choices))
 
     def blur(self, *_):
         if self.ime.mode:
